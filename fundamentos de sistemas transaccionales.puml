@@ -1,0 +1,102 @@
+@startuml
+header Flujo Transaccional de Pago de Factura
+footer Página %page% of %lastpage%\nmade with ♥ by Arquitectura de Software
+title Pago Transaccional de Factura - ACID + Idempotencia
+autonumber
+
+actor Usuario
+boundary API_Gateway
+control Servicio_Pagos
+entity Base_Datos
+queue Broker_Eventos
+
+== Inicio del flujo ==
+Usuario -> API_Gateway: POST /payments\nIdempotency-Key
+activate API_Gateway
+
+API_Gateway -> Servicio_Pagos: Solicitud de pago
+activate Servicio_Pagos
+
+== Validación de idempotencia ==
+Servicio_Pagos -> Base_Datos: Buscar Idempotency-Key
+activate Base_Datos
+note right
+  Se valida si el request ya fue
+  procesado previamente para evitar
+  cobros duplicados.
+end note
+
+Base_Datos --> Servicio_Pagos: Resultado búsqueda
+deactivate Base_Datos
+
+alt Clave existente
+    Servicio_Pagos --> API_Gateway: Retornar respuesta previa
+    API_Gateway --> Usuario: Pago ya procesado
+    deactivate Servicio_Pagos
+    deactivate API_Gateway
+else Nueva transacción
+
+    == Inicio de transacción ACID ==
+    Servicio_Pagos -> Base_Datos: BEGIN TRANSACTION
+    activate Base_Datos
+
+    == Control de concurrencia ==
+    Servicio_Pagos -> Base_Datos: Lock factura (FOR UPDATE)
+    note right
+      Se bloquea la factura para evitar
+      pagos concurrentes.
+    end note
+
+    == Validación y débito ==
+    Servicio_Pagos -> Base_Datos: Validar estado factura
+    Servicio_Pagos -> Base_Datos: Debitar cuenta
+
+    alt Saldo insuficiente
+        Servicio_Pagos -> Base_Datos: ROLLBACK
+        note right
+          Se revierte toda la operación
+          garantizando atomicidad.
+        end note
+        Base_Datos --> Servicio_Pagos: Error saldo
+        Servicio_Pagos --> API_Gateway: Error pago
+        API_Gateway --> Usuario: Pago rechazado
+        deactivate Base_Datos
+        deactivate Servicio_Pagos
+        deactivate API_Gateway
+    else Saldo suficiente
+
+        == Registro transaccional ==
+        Servicio_Pagos -> Base_Datos: Registrar pago
+        Servicio_Pagos -> Base_Datos: Marcar factura PAGADA
+
+        == Commit ==
+        Servicio_Pagos -> Base_Datos: COMMIT
+        note right
+          Se asegura durabilidad
+          y consistencia de la transacción.
+        end note
+
+        == Persistencia idempotencia ==
+        Servicio_Pagos -> Base_Datos: Guardar Idempotency-Key + respuesta
+
+        deactivate Base_Datos
+
+        == Publicación de evento ==
+        Servicio_Pagos -> Broker_Eventos: Evento FACTURA_PAGADA
+        activate Broker_Eventos
+        note right
+          Se notifica a sistemas externos
+          (notificaciones, contabilidad, reportes).
+        end note
+        deactivate Broker_Eventos
+
+        == Respuesta al cliente ==
+        Servicio_Pagos --> API_Gateway: Pago exitoso
+        API_Gateway --> Usuario: Confirmación de pago
+
+        deactivate Servicio_Pagos
+        deactivate API_Gateway
+    end
+end
+
+@enduml
